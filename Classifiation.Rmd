@@ -1,0 +1,222 @@
+---
+title: "Classificcation for dead leafs "
+author: "Dr. Zach Mullen"
+date: "4 November 2026"
+output:
+  html_document:
+    df_print: paged
+  pdf_document: default
+---
+
+```{r setup, include=FALSE,message=FALSE,warning=FALSE}
+library(here)
+library(knitr)
+library(tinytex)
+library(tidyverse)
+library(readxl)
+
+knitr::opts_chunk$set(echo = TRUE)
+knitr::opts_chunk$set(message = FALSE)
+knitr::opts_chunk$set(warning = FALSE)
+knitr::opts_chunk$set(out.width = "60%", fig.align = "center")
+```
+
+
+Cleaning the tidy data and trying to make sense of it.  
+
+```{r}
+
+combined_data <- read_csv(list.files(here::here("Data", "Tidy Data"), pattern = "^data_[0-9]{4}-[0-9]{2}-[0-9]{2}\\.csv$", full.names = TRUE), show_col_types = FALSE)
+# Data cleaning
+
+glimpse(combined_data)
+
+# Dropping unnesary things 
+data1 <- combined_data |>
+  select(-software_version,-device_type,-qc_corrupt_tail,-source_row,-source_file,-barometric_pressure_hPa,-source_sheet,-qc_exact_duplicate,-timestamp_iso8601,range_m,-range_uncertainty_m,-qc_saturated,-battery_voltage,-range_m,altitude_uncalibrated_m,-altitude_uncertainty_m,-altitude_uncalibrated_m,-barometric_pressure_uncertainty_hPa,-weekday,-surface_temperature_uncertainty_C)
+
+glimpse(data1)
+
+# There is a lot high correlation in all of the columns that have _uncertainty_, qc_ so those need to be dropped
+# Some errors in the temperature since -273 c is impossible.
+
+
+data2 <- combined_data |>
+  filter(UID == 3343,
+         !qc_exact_duplicate, !qc_corrupt_tail, !qc_saturated) |>
+  mutate(surface_temperature_C = na_if(surface_temperature_C, -273),
+         leaf_minus_air_C = surface_temperature_C - air_temperature_C) |>
+  select(UID, measurement_date, batch_number, reading_in_batch,   # keys only
+         surface_temperature_C, air_temperature_C, leaf_minus_air_C,
+         relative_humidity_percent,
+         ends_with("_irradiance_uW_per_cm_squared"))
+glimpse(data2)
+
+```
+
+The experiment has 3 pots that are filled to different settings so we need to classify them accordingly.
+
+```{r}
+# Build the pot-to-batch key from the field log
+
+log_path <- "C:/Users/jmeji/Desktop/Carma_Data/Research Team/Greenhouse/Fall 2026/Drought Fall 26 STELLA Measurement Notes and Data Analysis.xlsx"
+raw_log  <- read_excel(log_path, sheet = "Stella Measurements", col_names = FALSE)
+
+# The sheet is one block per day: a "Date:" row, then rows of
+# pot / batch / C-or-M. Pot names only appear on the first row of each
+# group, so we fill them downward.
+batch_key <- raw_log |>
+  transmute(date_cell = ...1, pot_cell = ...1, batch = ...2, cm = ...3) |>
+  mutate(measurement_date = if_else(grepl("^Date", date_cell),
+                                    as.Date(suppressWarnings(as.numeric(batch)),
+                                            origin = "1899-12-30"),
+                                    as.Date(NA))) |>
+  fill(measurement_date, .direction = "down") |>
+  mutate(pot = if_else(grepl("^[CMS][0-9]$", pot_cell), pot_cell, NA_character_)) |>
+  fill(pot, .direction = "down") |>
+  filter(toupper(cm) %in% c("C", "M"), !is.na(batch)) |>
+  transmute(measurement_date,
+            batch_number = as.integer(batch),
+            pot,
+            scan_type = toupper(cm),
+            treatment = substr(pot, 1, 1))   # C = control, M = moderate, S = severe
+
+```
+
+Now we need to convert the reflectance into the NVDI score
+```{r}
+irr_cols <- grep("_irradiance_uW_per_cm_squared$", names(data1), value = TRUE)
+
+panel <- data1 |>
+  inner_join(batch_key |> filter(scan_type == "C"),
+             by = c("measurement_date", "batch_number")) |>
+  group_by(measurement_date, batch_number) |>
+  summarise(across(all_of(irr_cols), mean), .groups = "drop") |>
+  mutate(batch_number = batch_number + 1L)          # line it up with the leaf batch
+
+leaf <- data1 |>
+  inner_join(batch_key |> filter(scan_type == "M"),
+             by = c("measurement_date", "batch_number"))
+
+refl <- leaf |>
+  inner_join(panel, by = c("measurement_date", "batch_number"),
+             suffix = c("", "_ref")) |>
+  mutate(
+    rho650 = irradiance_650nm_red_irradiance_uW_per_cm_squared /
+             irradiance_650nm_red_irradiance_uW_per_cm_squared_ref,
+    rho860 = irradiance_860nm_near_infrared_irradiance_uW_per_cm_squared /
+             irradiance_860nm_near_infrared_irradiance_uW_per_cm_squared_ref,
+    NDVI   = (rho860 - rho650) / (rho860 + rho650)
+  ) |>
+  # Scans where the leaf was brighter than the panel, or NDVI is negative,
+  # are pairing errors (for example the October 27 severe-drought pots).
+  filter(NDVI >= 0, rho650 < 1.5, rho860 < 1.5)
+```
+
+Now we need to create the labels for the data as the data doesnt bring them.
+
+Also all the pots that are from oct 1 are healthy and this is a good baseline because the this can make our predictor work in different conditions
+```{r}
+cutoff <- as.Date("2026-10-20")   # justify with the water-table schedule
+drop_moderate <- TRUE
+
+model_data <- refl |>
+  mutate(
+    status = case_when(
+      measurement_date == as.Date("2026-10-01")                    ~ "healthy",
+      treatment == "C"                                             ~ "healthy",
+      treatment == "S" & measurement_date >= cutoff                ~ "stressed",
+      treatment == "M" & measurement_date >= cutoff & !drop_moderate ~ "stressed",
+      TRUE                                                         ~ NA_character_
+    ),
+    stressed = as.integer(status == "stressed")
+  ) |>
+  filter(!is.na(status))
+
+model_data |> count(status, treatment)
+model_data |> group_by(measurement_date, status) |> summarise(n = n(), mean_NDVI = mean(NDVI))
+
+glimpse(model_data)
+
+```
+
+
+```{r}
+library(glmnet)
+
+model_data <- model_data |>
+  mutate(
+    # Red-edge index: shifts early under stress, uses the 730 and 760 bands.
+    rho730 = irradiance_730nm_near_infrared_irradiance_uW_per_cm_squared /
+             irradiance_730nm_near_infrared_irradiance_uW_per_cm_squared_ref,
+    rho760 = irradiance_760nm_near_infrared_irradiance_uW_per_cm_squared /
+             irradiance_760nm_near_infrared_irradiance_uW_per_cm_squared_ref,
+    red_edge = (rho760 - rho730) / (rho760 + rho730),
+    light    = irradiance_860nm_near_infrared_irradiance_uW_per_cm_squared_ref,
+    # Leaf minus air temperature: stressed leaves close their pores and run warmer.
+    leaf_minus_air_C = surface_temperature_C - air_temperature_C
+  ) |>
+  drop_na(NDVI, red_edge, leaf_minus_air_C, relative_humidity_percent, light)
+
+predictors <- c("NDVI", "red_edge", "leaf_minus_air_C",
+                "relative_humidity_percent", "light")
+
+x <- as.matrix(model_data[, predictors])
+y <- model_data$stressed
+
+# Assign each pot to one of K folds. With 9 pots, K = 3 gives three pots
+# held out per fold. (Moderate pots are dropped, so you may have fewer.)
+set.seed(3400)
+K <- 3
+
+pots <- unique(model_data$pot)
+
+pot_fold <- tibble(pot = pots, fold = sample(rep_len(1:K, length(pots))))
+
+foldid <- pot_fold$fold[match(model_data$pot, pot_fold$pot)]
+
+```
+
+
+
+```{r}
+alphas <- c(0, 0.25, 0.5, 0.75, 1)
+
+cv_fits <- lapply(alphas, function(a) {
+  cv.glmnet(x, y, family = "binomial", alpha = a,
+            foldid = foldid, type.measure = "auc",
+            standardize = TRUE)       # bands sit on very different scales
+})
+
+cv_summary <- tibble(
+  alpha      = alphas,
+  best_lambda = sapply(cv_fits, \(f) f$lambda.min),
+  cv_auc     = sapply(cv_fits, \(f) max(f$cvm))
+)
+cv_summary
+
+best     <- which.max(cv_summary$cv_auc)
+best_fit <- cv_fits[[best]]
+best_alpha <- alphas[best]
+
+coef(best_fit, s = "lambda.min")
+
+
+oof <- numeric(nrow(x))
+for (k in 1:K) {
+  test  <- foldid == k
+  fit_k <- glmnet(x[!test, ], y[!test], family = "binomial",
+                  alpha = best_alpha, lambda = best_fit$lambda.min)
+  oof[test] <- predict(fit_k, newx = x[test, ], type = "response")
+}
+
+model_data$p_stressed <- oof
+model_data$pred <- as.integer(oof > 0.5)
+
+table(actual = model_data$stressed, predicted = model_data$pred)
+
+# False positives: healthy scans called stressed, by treatment and day.
+model_data |>
+  filter(stressed == 0, pred == 1) |>
+  count(treatment, measurement_date)
+```

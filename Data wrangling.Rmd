@@ -1,0 +1,72 @@
+---
+title: "Project: Leaf classification — Data wrangling"
+author: "Jacob Mejia Jimenez"
+output:
+  html_document:
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+library(knitr)
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+## Import and clean all measurement files
+
+The `Data` folder contains nine sources: Excel workbooks, one CSV, and one
+binary Excel workbook. This report runs `tidy leaf data.R`, which imports all
+source sheets, cleans the readings, and writes one CSV per measurement date to
+`Data/Tidy Data`. The binary Excel file is converted to a temporary CSV by
+`extract xlsb.py` using Python's `pyxlsb` package; all cleaning and daily
+exports are done in R.
+
+```{r run-wrangling}
+project_dir <- "C:/Users/jmeji/Desktop/CU Boulder Class/2026 Fall/STAT 3400 - Applied Regression/03 Homework/Leaf Classification"
+source(file.path(project_dir, "tidy leaf data.R"), local = TRUE)
+```
+
+The code trims ordinary and nonbreaking spaces from headers and values,
+restores the missing header in the second November 5 sheet, and uses the
+timestamp to assign dates. The file named `oct29drought.xlsx` includes both
+October 28 and October 29 measurements, so those dates have separate exports.
+
+## Source checks
+
+Some November 5 readings appear in both workbook sheets. The second copy is
+removed when every source field matches; exact repeated readings within one
+sheet are retained and flagged. A few source rows have another record's text
+in their final five fields. Those fields are set to missing while the earlier
+measurements remain available.
+
+```{r source-checks}
+kable(import_log)
+kable(quality_by_day)
+```
+
+The counts below identify batches that differ from 21 readings. These are
+kept for review rather than silently discarded. `UID` distinguishes devices
+that reuse the same batch numbers on the same date.
+
+```{r batch-checks}
+kable(
+  batch_summary %>%
+    filter(n_readings != 21) %>%
+    select(measurement_date, UID, batch_number, n_readings,
+           n_corrupt_tail, n_exact_duplicate, n_saturated)
+)
+```
+
+## Tidy CSV files
+
+Each CSV contains the 92 original fields plus the parsed date and time,
+source location, within-batch reading number, and quality flags. The original
+variable names remain in the columns so they can be traced back to the STELLA
+export. All filenames follow `data_YYYY-MM-DD.csv`.
+
+```{r exports}
+kable(data.frame(file = basename(list.files(tidy_dir, pattern = "^data_[0-9]{4}-[0-9]{2}-[0-9]{2}\\.csv$"))))
+```
+
+The source files contain no leaf-class labels. `batch_summary` in the R
+session averages the 12 irradiance bands by date, device, and batch, but no
+classification response is assigned.
