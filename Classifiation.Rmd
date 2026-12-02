@@ -145,41 +145,38 @@ glimpse(model_data)
 library(glmnet)
 
 model_data <- model_data |>
-  mutate(
-    # Red-edge index: shifts early under stress, uses the 730 and 760 bands.
-    rho730 = irradiance_730nm_near_infrared_irradiance_uW_per_cm_squared /
-             irradiance_730nm_near_infrared_irradiance_uW_per_cm_squared_ref,
-    rho760 = irradiance_760nm_near_infrared_irradiance_uW_per_cm_squared /
-             irradiance_760nm_near_infrared_irradiance_uW_per_cm_squared_ref,
-    red_edge = (rho760 - rho730) / (rho760 + rho730),
-    light    = irradiance_860nm_near_infrared_irradiance_uW_per_cm_squared_ref,
-    # Leaf minus air temperature: stressed leaves close their pores and run warmer.
-    leaf_minus_air_C = surface_temperature_C - air_temperature_C
-  ) |>
-  drop_na(NDVI, red_edge, leaf_minus_air_C, relative_humidity_percent, light)
+  mutate(across(all_of(predictors), as.numeric),
+         stressed = as.integer(as.character(stressed))) |>
+  filter(!is.na(pot), !is.na(stressed)) |>
+  drop_na(all_of(predictors))
 
-predictors <- c("NDVI", "red_edge", "leaf_minus_air_C",
-                "relative_humidity_percent", "light")
+
+pot_class <- model_data |>
+  group_by(pot) |>
+  summarise(any_stress = any(stressed == 1), .groups = "drop")
+
+n_stress  <- sum(pot_class$any_stress)
+n_healthy <- sum(!pot_class$any_stress)
+pot_class   # see which pots are in each group
+
+# K cross validation
+
+K <- min(3, n_stress, n_healthy)
+if (K < 2) stop("Need at least 2 stressed and 2 healthy pots for pot-level CV.")
+
 
 x <- as.matrix(model_data[, predictors])
 y <- model_data$stressed
 
-# Assign each pot to one of K folds. With 9 pots, K = 3 gives three pots
-# held out per fold. (Moderate pots are dropped, so you may have fewer.)
-set.seed(3400)
-K <- 3
-
-pots <- unique(model_data$pot)
-
-pot_fold <- tibble(pot = pots, fold = sample(rep_len(1:K, length(pots))))
-
+pot_fold <- pot_class |>
+  group_by(any_stress) |>
+  mutate(fold = sample(rep_len(1:K, n()))) |>
+  ungroup()
 foldid <- pot_fold$fold[match(model_data$pot, pot_fold$pot)]
 
-```
+stopifnot(length(foldid) == nrow(x), !anyNA(foldid))
+table(stressed = y, fold = foldid)   # every column should now have 0s and 1s
 
-
-
-```{r}
 alphas <- c(0, 0.25, 0.5, 0.75, 1)
 
 cv_fits <- lapply(alphas, function(a) {
@@ -187,7 +184,11 @@ cv_fits <- lapply(alphas, function(a) {
             foldid = foldid, type.measure = "auc",
             standardize = TRUE)       # bands sit on very different scales
 })
+```
 
+
+
+```{r}
 cv_summary <- tibble(
   alpha      = alphas,
   best_lambda = sapply(cv_fits, \(f) f$lambda.min),
@@ -201,8 +202,8 @@ best_alpha <- alphas[best]
 
 coef(best_fit, s = "lambda.min")
 
-
 oof <- numeric(nrow(x))
+
 for (k in 1:K) {
   test  <- foldid == k
   fit_k <- glmnet(x[!test, ], y[!test], family = "binomial",
@@ -215,7 +216,7 @@ model_data$pred <- as.integer(oof > 0.5)
 
 table(actual = model_data$stressed, predicted = model_data$pred)
 
-# False positives: healthy scans called stressed, by treatment and day.
+#False positives.
 model_data |>
   filter(stressed == 0, pred == 1) |>
   count(treatment, measurement_date)
