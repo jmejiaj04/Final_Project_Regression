@@ -1,6 +1,6 @@
 ---
 title: "Classificcation for dead leafs "
-author: "Dr. Zach Mullen"
+author: "Jacob Mejia Jimenez"
 date: "4 November 2026"
 output:
   html_document:
@@ -21,6 +21,7 @@ knitr::opts_chunk$set(warning = FALSE)
 knitr::opts_chunk$set(out.width = "60%", fig.align = "center")
 ```
 
+## Data Cleaning
 
 Cleaning the tidy data and trying to make sense of it.  
 
@@ -42,8 +43,7 @@ glimpse(data1)
 
 
 data2 <- combined_data |>
-  filter(UID == 3343,
-         !qc_exact_duplicate, !qc_corrupt_tail, !qc_saturated) |>
+  filter(!qc_exact_duplicate, !qc_corrupt_tail, !qc_saturated) |>
   mutate(surface_temperature_C = na_if(surface_temperature_C, -273),
          leaf_minus_air_C = surface_temperature_C - air_temperature_C) |>
   select(UID, measurement_date, batch_number, reading_in_batch,   # keys only
@@ -53,6 +53,8 @@ data2 <- combined_data |>
 glimpse(data2)
 
 ```
+
+## Pot-to-Batch Key
 
 The experiment has 3 pots that are filled to different settings so we need to classify them accordingly.
 
@@ -79,39 +81,68 @@ batch_key <- raw_log |>
             batch_number = as.integer(batch),
             pot,
             scan_type = toupper(cm),
-            treatment = substr(pot, 1, 1))   # C = control, M = moderate, S = severe
+            treatment = substr(pot, 1, 1)) |>   # C = control, M = moderate, S = severe
+  group_by(measurement_date) |>
+  mutate(segment = cumsum(c(TRUE, diff(batch_number) < 0))) |>
+  ungroup()
+
+# Oct 23 and Oct 27 used a second STELLA whose batch numbers restart at 1
+device_key <- tribble(
+  ~measurement_date,     ~segment, ~UID,
+  as.Date("2026-10-23"), 2L,       8133,
+  as.Date("2026-10-27"), 2L,       1316
+)
+
+batch_key <- batch_key |>
+  left_join(device_key, by = c("measurement_date", "segment")) |>
+  mutate(UID = coalesce(UID, 3343)) |>
+  select(-segment)
+
+stopifnot(!anyDuplicated(batch_key[c("measurement_date", "UID", "batch_number")]))
 
 ```
 
-Now we need to convert the reflectance into the NVDI score
-```{r}
-irr_cols <- grep("_irradiance_uW_per_cm_squared$", names(data1), value = TRUE)
+## Reflectance and NDVI
 
-panel <- data1 |>
+Now we need to convert the reflectance into the NVDI score
+
+The NVDI score is Normalized difference vegetation index and is a metric for quantifying the health and density of vegetation using sensor data. It is calculated from spectrometric data at two specific bands: red and near-infrared.
+
+```{r}
+irr_cols <- grep("_irradiance_uW_per_cm_squared$", names(data2), value = TRUE)
+
+panel <- data2 |>
   inner_join(batch_key |> filter(scan_type == "C"),
-             by = c("measurement_date", "batch_number")) |>
-  group_by(measurement_date, batch_number) |>
+             by = c("measurement_date", "UID", "batch_number")) |>
+  group_by(measurement_date, UID, batch_number) |>
   summarise(across(all_of(irr_cols), mean), .groups = "drop") |>
   mutate(batch_number = batch_number + 1L)          # line it up with the leaf batch
 
-leaf <- data1 |>
+leaf <- data2 |>
   inner_join(batch_key |> filter(scan_type == "M"),
-             by = c("measurement_date", "batch_number"))
+             by = c("measurement_date", "UID", "batch_number"))
 
 refl <- leaf |>
-  inner_join(panel, by = c("measurement_date", "batch_number"),
+  inner_join(panel, by = c("measurement_date", "UID", "batch_number"),
              suffix = c("", "_ref")) |>
   mutate(
     rho650 = irradiance_650nm_red_irradiance_uW_per_cm_squared /
              irradiance_650nm_red_irradiance_uW_per_cm_squared_ref,
+    rho730 = irradiance_730nm_near_infrared_irradiance_uW_per_cm_squared /
+             irradiance_730nm_near_infrared_irradiance_uW_per_cm_squared_ref,
+    rho760 = irradiance_760nm_near_infrared_irradiance_uW_per_cm_squared /
+             irradiance_760nm_near_infrared_irradiance_uW_per_cm_squared_ref,
     rho860 = irradiance_860nm_near_infrared_irradiance_uW_per_cm_squared /
              irradiance_860nm_near_infrared_irradiance_uW_per_cm_squared_ref,
-    NDVI   = (rho860 - rho650) / (rho860 + rho650)
+    NDVI   = (rho860 - rho650) / (rho860 + rho650),
+    red_edge = (rho760 - rho730) / (rho760 + rho730),
+    light    = irradiance_860nm_near_infrared_irradiance_uW_per_cm_squared_ref
   ) |>
-  # Scans where the leaf was brighter than the panel, or NDVI is negative,
-  # are pairing errors (for example the October 27 severe-drought pots).
+  # Scans where the leaf was brighter than the panel, or NDVI is negative,  are pairing errors (for example the October 27 severe-drought pots).
   filter(NDVI >= 0, rho650 < 1.5, rho860 < 1.5)
 ```
+
+## Labels
 
 Now we need to create the labels for the data as the data doesnt bring them.
 
@@ -140,44 +171,55 @@ glimpse(model_data)
 
 ```
 
+## Model
+
+### Predictors
 
 ```{r}
 library(glmnet)
 
-model_data <- model_data |>
-  mutate(
-    # Red-edge index: shifts early under stress, uses the 730 and 760 bands.
-    rho730 = irradiance_730nm_near_infrared_irradiance_uW_per_cm_squared /
-             irradiance_730nm_near_infrared_irradiance_uW_per_cm_squared_ref,
-    rho760 = irradiance_760nm_near_infrared_irradiance_uW_per_cm_squared /
-             irradiance_760nm_near_infrared_irradiance_uW_per_cm_squared_ref,
-    red_edge = (rho760 - rho730) / (rho760 + rho730),
-    light    = irradiance_860nm_near_infrared_irradiance_uW_per_cm_squared_ref,
-    # Leaf minus air temperature: stressed leaves close their pores and run warmer.
-    leaf_minus_air_C = surface_temperature_C - air_temperature_C
-  ) |>
-  drop_na(NDVI, red_edge, leaf_minus_air_C, relative_humidity_percent, light)
-
 predictors <- c("NDVI", "red_edge", "leaf_minus_air_C",
                 "relative_humidity_percent", "light")
+
+model_data <- model_data |>
+  mutate(across(all_of(predictors), as.numeric),
+         stressed = as.integer(as.character(stressed))) |>
+  filter(!is.na(pot), !is.na(stressed)) |>
+  drop_na(all_of(predictors))
+```
+
+### Cross-Validation Folds
+
+```{r}
+pot_class <- model_data |>
+  group_by(pot) |>
+  summarise(any_stress = any(stressed == 1), .groups = "drop")
+
+n_stress  <- sum(pot_class$any_stress)
+n_healthy <- sum(!pot_class$any_stress)
+pot_class   # see which pots are in each group
+
+# K cross validation
+
+K <- min(3, n_stress, n_healthy)
+if (K < 2) stop("Need at least 2 stressed and 2 healthy pots for pot-level CV.")
+
 
 x <- as.matrix(model_data[, predictors])
 y <- model_data$stressed
 
-# Assign each pot to one of K folds. With 9 pots, K = 3 gives three pots
-# held out per fold. (Moderate pots are dropped, so you may have fewer.)
 set.seed(3400)
-K <- 3
-
-pots <- unique(model_data$pot)
-
-pot_fold <- tibble(pot = pots, fold = sample(rep_len(1:K, length(pots))))
-
+pot_fold <- pot_class |>
+  group_by(any_stress) |>
+  mutate(fold = sample(rep_len(1:K, n()))) |>
+  ungroup()
 foldid <- pot_fold$fold[match(model_data$pot, pot_fold$pot)]
 
+stopifnot(length(foldid) == nrow(x), !anyNA(foldid))
+table(stressed = y, fold = foldid)   # every column should now have 0s and 1s
 ```
 
-
+### Elastic Net
 
 ```{r}
 alphas <- c(0, 0.25, 0.5, 0.75, 1)
@@ -200,9 +242,13 @@ best_fit <- cv_fits[[best]]
 best_alpha <- alphas[best]
 
 coef(best_fit, s = "lambda.min")
+```
 
+### Out-of-Fold Predictions
 
+```{r}
 oof <- numeric(nrow(x))
+
 for (k in 1:K) {
   test  <- foldid == k
   fit_k <- glmnet(x[!test, ], y[!test], family = "binomial",
@@ -211,12 +257,74 @@ for (k in 1:K) {
 }
 
 model_data$p_stressed <- oof
-model_data$pred <- as.integer(oof > 0.5)
+model_data$pred <- as.integer(oof > .5)
+```
 
-table(actual = model_data$stressed, predicted = model_data$pred)
+## Results
 
-# False positives: healthy scans called stressed, by treatment and day.
-model_data |>
-  filter(stressed == 0, pred == 1) |>
-  count(treatment, measurement_date)
+### Confusion Matrix
+
+```{r}
+confusion_matrix <- table(
+  actual    = factor(model_data$stressed, levels = c(0, 1), labels = c("Healthy", "Stressed")),
+  predicted = factor(model_data$pred,     levels = c(0, 1), labels = c("Healthy", "Stressed"))
+)
+confusion_matrix
+```
+
+### Metrics
+
+```{r}
+TN <- confusion_matrix["Healthy",  "Healthy"]
+FP <- confusion_matrix["Healthy",  "Stressed"]
+FN <- confusion_matrix["Stressed", "Healthy"]
+TP <- confusion_matrix["Stressed", "Stressed"]
+n  <- sum(confusion_matrix)
+
+# AUC: 0.5 = coin flip
+auc_fn <- function(y, p) {
+  r  <- rank(p)
+  n1 <- sum(y == 1); n0 <- sum(y == 0)
+  (sum(r[y == 1]) - n1 * (n1 + 1) / 2) / (n1 * n0)
+}
+
+p_obs <- (TP + TN) / n
+p_exp <- ((TP + FP) * (TP + FN) + (TN + FN) * (TN + FP)) / n^2
+
+model_stats <- tibble(
+  metric = c("Accuracy",
+             "Baseline accuracy (always 'healthy')",
+             "Sensitivity / recall",
+             "Specificity",
+             "Precision",
+             "Negative predictive value",
+             "F1 score",
+             "Balanced accuracy",
+             "AUC (out-of-fold)"),
+  value  = c((TP + TN) / n,
+             (TN + FP) / n,
+             TP / (TP + FN),
+             TN / (TN + FP),
+             if ((TP + FP) > 0) TP / (TP + FP) else NA,
+             if ((TN + FN) > 0) TN / (TN + FN) else NA,
+             if (TP > 0) 2 * TP / (2 * TP + FP + FN) else 0,
+             (TP / (TP + FN) + TN / (TN + FP)) / 2,
+             auc_fn(model_data$stressed, model_data$p_stressed))
+)
+
+kable(model_stats, digits = 3)
+```
+
+
+## Squared Terms and Interactions experiment to make the model better
+
+
+```{r}
+x_poly <- model.matrix(~ (NDVI + red_edge + leaf_minus_air_C)^2 +
+                         I(NDVI^2) + I(red_edge^2) + I(leaf_minus_air_C^2) + log(light),
+                       data = model_data)[, -1]
+
+cv_poly <- cv.glmnet(x_poly, y, family = "binomial", alpha = 0.5,
+                     foldid = foldid, type.measure = "auc")
+max(cv_poly$cvm)   # compare with your current CV AUC
 ```
